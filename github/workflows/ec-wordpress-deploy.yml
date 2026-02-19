@@ -1,0 +1,132 @@
+name: EC WordPress Build & Deploy workflow
+
+# This workflow automates the build process for a WordPress project and deploys the production-ready code to a separate branch.
+# See the README.md in this directory for full documentation and setup instructions.
+
+on:
+  push:
+    # Configure the branches that will trigger a deployment.
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: write # Required to push to the '-built' branch.
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Get the code from the repo
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Required to push to another branch.
+
+      # 2. Setup Node (adjust version for your theme)
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18' # Specify the Node.js version required by your theme.
+
+      # 3. Build WordPress theme
+      - name: Install WordPress theme dependencies
+        # IMPORTANT: Replace `<your-theme>` with your theme's directory name.
+        working-directory: themes/<your-theme>
+        run: npm install
+
+      # 4. Build theme assets
+      - name: Build theme assets
+        # IMPORTANT: Replace `<your-theme>` with your theme's directory name.
+        working-directory: themes/<your-theme>
+        run: npm run build
+
+      # 4.5 Setup PHP and Composer
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'  # This needs to match your WordPress hosting environment.
+
+      - name: Install Composer dependencies (install plugins)
+        run: |
+          curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+          composer install --no-dev --prefer-dist --optimize-autoloader --ignore-platform-reqs
+          
+          echo "=== INSTALLED PLUGINS ==="
+          ls -la plugins/ || echo "No plugins dir (expected if no custom plugins)"
+
+
+      # 5. Create a clean deployable repo
+      - name: Prepare production build
+        run: |
+          # Create a clean directory for the build.
+          mkdir -p /tmp/deploy
+
+          # Copy the entire repository, excluding development-related files and directories.
+          rsync -av --delete ./ /tmp/deploy/ \
+            --exclude .git \
+            --exclude .github \
+            --exclude .idea \
+            --exclude node_modules/ \
+            --exclude themes/<your-theme>/node_modules/ \
+            --exclude tests/ \
+            --exclude tests/** \
+            --exclude '*.log'
+
+          # Remove .gitignore files from the deploy directory to ensure all built assets are included.
+          rm -f /tmp/deploy/themes/<your-theme>/.gitignore
+          rm -f /tmp/deploy/.gitignore
+
+          # Verify the contents of the deploy directory for debugging purposes.
+          echo "=== DEPLOY CONTENTS ==="
+          ls -la /tmp/deploy/
+          ls -la /tmp/deploy/themes/<your-theme>/
+          ls -la /tmp/deploy/themes/<your-theme>/public/build/assets || echo "No built assets found!"
+
+      # 6. Deploy to a dedicated '-built' branch.
+      # This pattern nukes and replaces the contents of the target branch with the new build.
+      - name: Deploy to built branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SOURCE_BRANCH="${{ github.ref_name }}"
+          if [ "$SOURCE_BRANCH" = "main" ]; then
+            BUILT_BRANCH="main-built"
+          elif [ "$SOURCE_BRANCH" = "develop" ]; then
+            BUILT_BRANCH="develop-built"
+          else
+            echo "Skipping non-deploy branch: $SOURCE_BRANCH"
+            exit 0
+          fi
+
+          echo "Deploying $SOURCE_BRANCH → $BUILT_BRANCH"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Fetch the full history of the built branch to preserve commit history.
+          git fetch origin "$BUILT_BRANCH" --depth=0 || true
+
+          # Check if the built branch exists on the remote. If so, check it out.
+          # Otherwise, create an orphan branch to start fresh.
+          if git show-ref --verify --quiet "refs/remotes/origin/$BUILT_BRANCH"; then
+            git checkout "$BUILT_BRANCH"
+            git pull origin "$BUILT_BRANCH"  # Ensure we have the latest version.
+          else
+            git checkout --orphan "$BUILT_BRANCH"
+          fi
+
+          # Replace all contents of the branch with the fresh production build.
+          git rm -rf .
+          cp -R /tmp/deploy/* .
+          cp -R /tmp/deploy/.* . 2>/dev/null || true
+
+          # Commit the new build.
+          git add -A
+          git commit -m "Deploy $SOURCE_BRANCH → $BUILT_BRANCH [${GITHUB_SHA::7}]"
+          
+          # Push the changes to the built branch.
+          git push origin "$BUILT_BRANCH"
+
+          echo "✅ Deployed to $BUILT_BRANCH"
