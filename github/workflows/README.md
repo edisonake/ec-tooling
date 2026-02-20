@@ -1,4 +1,4 @@
-# WordPress "Built Branch" Deployment Workflow
+# EC WordPress "Built Branch" Deployment Workflow
 
 ## Overview
 
